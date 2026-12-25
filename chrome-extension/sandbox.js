@@ -232,12 +232,155 @@ function glbToBinaryStl(buffer) {
   return out;
 }
 
-function glbToObj(buffer) {
+function textureExtension(mimeType) {
+  if (mimeType === "image/png") return "png";
+  if (mimeType === "image/jpeg") return "jpg";
+  if (mimeType === "image/webp") return "webp";
+  return "bin";
+}
+
+async function extractTextures(json, bin, baseUrl) {
+  const textures = [];
+  const usedNames = new Set();
+
+  for (let i = 0; i < (json.images || []).length; i++) {
+    const image = json.images[i];
+    const ext = textureExtension(image.mimeType);
+    let data = null;
+
+    if (image.bufferView !== undefined) {
+      const bufferView = json.bufferViews[image.bufferView];
+      const start = (bufferView.byteOffset || 0);
+      data = bin.slice(start, start + bufferView.byteLength);
+    } else if (image.uri) {
+      try {
+        const url = new URL(image.uri, baseUrl || undefined);
+        if (/^(https?:|blob:|data:)/i.test(url.protocol)) {
+          const response = await fetch(url.href, { credentials: "include" });
+          if (response.ok) data = new Uint8Array(await response.arrayBuffer());
+        }
+      } catch {
+        // External texture unreachable; reported in stats.warnings.
+      }
+    }
+
+    const base = (image.name || `texture_${i + 1}`).replace(/[^a-z0-9_.-]+/gi, "_").replace(/[. ]+$/g, "") || `texture_${i + 1}`;
+    let name = `${base}.${ext}`;
+    let suffix = 2;
+    while (usedNames.has(name)) name = `${base}_${suffix++}.${ext}`;
+    usedNames.add(name);
+    textures.push({ name, data });
+  }
+
+  return textures;
+}
+
+function firstTexCoordAccessor(primitive) {
+  const keys = Object.keys(primitive.attributes || {}).sort();
+  const key = keys.find((k) => /^TEXCOORD_\d+$/.test(k));
+  return key === undefined ? null : primitive.attributes[key];
+}
+
+function textureImageIndex(texture) {
+  if (!texture) return undefined;
+  return texture.source ?? texture.extensions?.EXT_texture_webp?.source;
+}
+
+function textureTransformNote(material, textureIndex, json) {
+  const texture = (json.textures || [])[textureIndex];
+  const transform = texture?.extensions?.KHR_texture_transform
+    || material?.pbrMetallicRoughness?.baseColorTexture?.extensions?.KHR_texture_transform;
+  if (transform?.scale || transform?.offset) {
+    const s = transform.scale || [1, 1];
+    const o = transform.offset || [0, 0];
+    return `KHR_texture_transform: uv offset [${o[0].toFixed(4)}, ${o[1].toFixed(4)}], scale [${s[0].toFixed(4)}, ${s[1].toFixed(4)}] (not applied by MTL; importers may need manual UV scaling).`;
+  }
+  return null;
+}
+
+function crc32(bytes) {
+  let table = crc32.table;
+  if (!table) {
+    table = crc32.table = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+      table[n] = c >>> 0;
+    }
+  }
+  let crc = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) crc = table[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8);
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+
+function buildZip(files) {
+  const chunks = [];
+  const central = [];
+  let offset = 0;
+  const encoder = new TextEncoder();
+
+  for (const file of files) {
+    const nameBytes = encoder.encode(file.name);
+    const data = new Uint8Array(file.data);
+    const crc = crc32(data);
+
+    const local = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(local.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(8, 0, true);
+    lv.setUint16(10, 0, true);
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, data.length, true);
+    lv.setUint32(22, data.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    local.set(nameBytes, 30);
+    chunks.push(local, data);
+
+    const entry = new Uint8Array(46 + nameBytes.length);
+    const ev = new DataView(entry.buffer);
+    ev.setUint32(0, 0x02014b50, true);
+    ev.setUint16(4, 20, true);
+    ev.setUint16(6, 20, true);
+    ev.setUint32(16, crc, true);
+    ev.setUint32(20, data.length, true);
+    ev.setUint32(24, data.length, true);
+    ev.setUint16(28, nameBytes.length, true);
+    ev.setUint32(42, offset, true);
+    entry.set(nameBytes, 46);
+    central.push(entry);
+
+    offset += local.length + data.length;
+  }
+
+  const centralSize = central.reduce((n, c) => n + c.length, 0);
+  const end = new Uint8Array(22);
+  const ev = new DataView(end.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, files.length, true);
+  ev.setUint16(10, files.length, true);
+  ev.setUint32(12, centralSize, true);
+  ev.setUint32(16, offset, true);
+  return [...chunks, ...central, end];
+}
+
+async function glbToObjPackage(buffer, textureFolder = "textures", mtlName = "model.mtl", baseUrl = undefined, zipBase = "model") {
   const { json, bin } = readGlb(buffer);
   const meshNodes = collectMeshNodes(json);
-  const lines = ["# Converted from Meshy GLB"];
+  const textures = await extractTextures(json, bin, baseUrl);
+  const lines = ["# Converted from Meshy GLB", `mtllib ${mtlName}`];
+  const mtlLines = ["# Converted from Meshy GLB"];
+  const mtlNotes = [];
+  const stats = { triangles: 0, texCoords: 0, images: (json.images || []).length, texturesFound: 0, warnings: [] };
+  stats.texturesFound = textures.filter((t) => t.data).length;
+  if (stats.images && stats.texturesFound < stats.images) {
+    stats.warnings.push(`${stats.images - stats.texturesFound} of ${stats.images} texture image(s) could not be extracted.`);
+  }
   let vertexOffset = 0;
+  let texCoordOffset = 0;
+  let normalOffset = 0;
   let objectIndex = 0;
+  let materialIndex = 0;
 
   for (const { node, world } of meshNodes) {
     const mesh = json.meshes[node.mesh];
@@ -247,40 +390,129 @@ function glbToObj(buffer) {
       if (primitive.attributes?.POSITION === undefined) throw new Error("GLB is missing POSITION.");
 
       const positions = accessorReader(json, bin, primitive.attributes.POSITION);
+      const texCoords = firstTexCoordAccessor(primitive) !== null
+        ? accessorReader(json, bin, firstTexCoordAccessor(primitive))
+        : null;
+      const normals = primitive.attributes.NORMAL !== undefined
+        ? accessorReader(json, bin, primitive.attributes.NORMAL)
+        : null;
       const indices = primitive.indices === undefined ? null : accessorReader(json, bin, primitive.indices);
       const objectName = String(mesh.name || node.name || `mesh_${objectIndex + 1}`)
         .replace(/[^a-z0-9_.-]+/gi, "_");
       lines.push(`o ${objectName}_${primitiveIndex + 1}`);
 
+      const materialName = `mat_${++materialIndex}`;
+      const material = primitive.material !== undefined ? (json.materials || [])[primitive.material] : null;
+      const baseColorTexture = material?.pbrMetallicRoughness?.baseColorTexture;
+      if (baseColorTexture !== undefined && !texCoords) {
+        stats.warnings.push(`Object ${objectName}_${primitiveIndex + 1} has a texture but no TEXCOORD UVs in the model: the texture will have no mapping.`);
+      }
+      if (baseColorTexture !== undefined) {
+        const texture = (json.textures || [])[baseColorTexture.index];
+        const imageIndex = textureImageIndex(texture);
+        if (textures[imageIndex]?.data) {
+          mtlLines.push(`newmtl ${materialName}`);
+          const baseColor = material.pbrMetallicRoughness.baseColorFactor || [1, 1, 1, 1];
+          mtlLines.push(`Kd ${baseColor[0].toFixed(4)} ${baseColor[1].toFixed(4)} ${baseColor[2].toFixed(4)}`);
+          mtlLines.push(`map_Kd ${textureFolder}/${textures[imageIndex].name}`);
+          const normalTexture = material.normalTexture;
+          if (normalTexture !== undefined) {
+            const normalImageIndex = textureImageIndex((json.textures || [])[normalTexture.index]);
+            if (textures[normalImageIndex]?.data) mtlLines.push(`map_Bump ${textureFolder}/${textures[normalImageIndex].name}`);
+          }
+          const transformNote = textureTransformNote(material, baseColorTexture.index, json);
+          if (transformNote) mtlLines.push(`# ${transformNote}`);
+          mtlLines.push("");
+          lines.push(`usemtl ${materialName}`);
+        } else if (imageIndex !== undefined) {
+          mtlNotes.push(`Texture ${textures[imageIndex]?.name || imageIndex} could not be extracted (external or missing).`);
+        }
+      }
+
       for (let i = 0; i < positions.count; i++) {
         const point = transform(world, positions.get(i));
         lines.push(`v ${point[0]} ${point[1]} ${point[2]}`);
       }
+      if (texCoords) {
+        stats.texCoords += texCoords.count;
+        for (let i = 0; i < texCoords.count; i++) {
+          const uv = texCoords.get(i);
+          lines.push(`vt ${uv[0]} ${1 - (uv[1] || 0)}`);
+        }
+      }
+      if (normals) {
+        for (let i = 0; i < normals.count; i++) {
+          const n = normals.get(i);
+          lines.push(`vn ${n[0]} ${n[1]} ${n[2]}`);
+        }
+      }
 
       const count = indices ? indices.count : positions.count;
+      stats.triangles += Math.floor(count / 3);
       for (let i = 0; i + 2 < count; i += 3) {
-        const a = (indices ? indices.get(i)[0] : i) + vertexOffset + 1;
-        const b = (indices ? indices.get(i + 1)[0] : i + 1) + vertexOffset + 1;
-        const c = (indices ? indices.get(i + 2)[0] : i + 2) + vertexOffset + 1;
-        lines.push(`f ${a} ${b} ${c}`);
+        const face = [0, 1, 2].map((k) => {
+          const vi = (indices ? indices.get(i + k)[0] : i + k) + vertexOffset + 1;
+          const ti = texCoords ? vi - vertexOffset + texCoordOffset : "";
+          const ni = normals ? vi - vertexOffset + normalOffset : "";
+          return ni !== "" ? `${vi}/${ti}/${ni}` : ti !== "" ? `${vi}/${ti}` : `${vi}`;
+        });
+        lines.push(`f ${face.join(" ")}`);
       }
 
       vertexOffset += positions.count;
+      if (texCoords) texCoordOffset += texCoords.count;
+      if (normals) normalOffset += normals.count;
       objectIndex++;
     }
   }
 
   if (!objectIndex) throw new Error("GLB does not contain triangle meshes.");
-  return new TextEncoder().encode(`${lines.join("\n")}\n`).buffer;
+  if (!mtlLines.some((line) => line.startsWith("newmtl"))) {
+    mtlNotes.push("No textures referenced by the model materials.");
+  }
+
+  const encoder = new TextEncoder();
+  const objData = encoder.encode(`${lines.join("\n")}\n`).buffer;
+  const mtlData = encoder.encode(`${[...mtlLines, ...mtlNotes.map((note) => `# ${note}`)].join("\n")}\n`).buffer;
+  const textureFiles = textures.filter((t) => t.data);
+  const zipParts = buildZip([
+    { name: `${zipBase}.obj`, data: objData },
+    { name: `${zipBase}.mtl`, data: mtlData },
+    ...textureFiles.map((t) => ({ name: `${zipBase}_textures/${t.name}`, data: t.data })),
+  ]);
+  const zipData = new Uint8Array(zipParts.reduce((n, c) => n + c.length, 0));
+  let zipOffset = 0;
+  for (const part of zipParts) {
+    zipData.set(part, zipOffset);
+    zipOffset += part.length;
+  }
+  return {
+    obj: objData,
+    mtl: mtlData,
+    textures: textureFiles,
+    zip: zipData.buffer,
+    stats,
+  };
 }
 
-async function convert(buffer, format) {
-  const mod = await getMeshyModule();
-  const result = mod.processMeshyFile(new Uint8Array(buffer));
-  if (!result?.success) throw new Error(result?.error || "Failed to decode .meshy.");
-  const glb = result.data instanceof Uint8Array ? result.data.buffer.slice(result.data.byteOffset, result.data.byteOffset + result.data.byteLength) : result.data;
+
+function isGlbBuffer(buffer) {
+  const bytes = new Uint8Array(buffer);
+  return bytes.length > 4 && bytes[0] === 0x67 && bytes[1] === 0x6c && bytes[2] === 0x54 && bytes[3] === 0x46;
+}
+
+async function convert(buffer, format, textureFolder, mtlName, baseUrl) {
+  let glb;
+  if (isGlbBuffer(buffer)) {
+    glb = buffer;
+  } else {
+    const mod = await getMeshyModule();
+    const result = mod.processMeshyFile(new Uint8Array(buffer));
+    if (!result?.success) throw new Error(result?.error || "Failed to decode .meshy.");
+    glb = result.data instanceof Uint8Array ? result.data.buffer.slice(result.data.byteOffset, result.data.byteOffset + result.data.byteLength) : result.data;
+  }
   if (format === "glb") return glb;
-  if (format === "obj") return glbToObj(glb);
+  if (format === "obj") return glbToObjPackage(glb, textureFolder || "textures", mtlName || "model.mtl", baseUrl, (mtlName || "model.mtl").replace(/\.mtl$/i, ""));
   if (format === "stl") return glbToBinaryStl(glb);
   throw new Error(`Unsupported output format: ${format}`);
 }
@@ -288,8 +520,8 @@ async function convert(buffer, format) {
 window.addEventListener("message", async (event) => {
   if (event.data?.type !== "convert") return;
   try {
-    const output = await convert(event.data.buffer, event.data.format);
-    event.source.postMessage({ id: event.data.id, ok: true, output }, event.origin, [output]);
+    const output = await convert(event.data.buffer, event.data.format, event.data.textureFolder, event.data.mtlName, event.data.baseUrl);
+    event.source.postMessage({ id: event.data.id, ok: true, output }, event.origin);
   } catch (error) {
     event.source.postMessage({ id: event.data.id, ok: false, error: error.message }, event.origin);
   }

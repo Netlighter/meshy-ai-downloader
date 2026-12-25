@@ -3,13 +3,13 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Meshy To STL</title>
+    <title>Meshy AI Downloader</title>
     <link rel="stylesheet" href="popup.css">
   </head>
   <body>
     <main>
       <header>
-        <h1>Meshy To STL</h1>
+        <h1>Meshy AI Downloader</h1>
         <button id="scan" type="button" title="Refresh current tab scan">Refresh</button>
       </header>
 
@@ -18,8 +18,8 @@
       <label for="format">Output format</label>
       <select id="format">
         <option value="stl">STL (3D printing)</option>
-        <option value="obj">OBJ (3D editors)</option>
-        <option value="glb">GLB (original decoded model)</option>
+        <option value="obj">OBJ + MTL + textures (3D editors)</option>
+        <option value="glb">GLB (original model: textures, bones, animations)</option>
       </select>
 
       <div class="row">

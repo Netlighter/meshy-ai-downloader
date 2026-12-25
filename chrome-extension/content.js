@@ -5,7 +5,10 @@ function collectMeshyLinks() {
     try {
       const url = new URL(value, location.href);
       const clean = url.href.split("#")[0];
-      if (/\.meshy(?:$|[?&])/i.test(clean) || clean.includes("misc/cdn-models")) {
+      const isMeshyAsset = /\.meshy(?:$|[?&])/i.test(clean)
+        || clean.includes("misc/cdn-models")
+        || /^https?:\/\/(assets|api)\.meshy\.ai\/[^?#]*\.glb(?:$|[?&])/i.test(clean);
+      if (isMeshyAsset) {
         urls.add(url.href);
       }
     } catch {
@@ -24,7 +27,7 @@ function collectMeshyLinks() {
   performance.getEntriesByType("resource").forEach((entry) => add(entry.name));
 
   const html = document.documentElement.innerHTML;
-  for (const match of html.matchAll(/https?:\/\/[^"'<>\\\s]+(?:\.meshy|misc\/cdn-models)[^"'<>\\\s]*/gi)) {
+  for (const match of html.matchAll(/https?:\/\/[^"'<>\\\s]+(?:\.meshy|misc\/cdn-models|(?:assets|api)\.meshy\.ai\/[^"'<>\\\s]*\.glb)[^"'<>\\\s]*/gi)) {
     add(match[0]);
   }
 

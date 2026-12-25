@@ -1,9 +1,15 @@
 const tabMeshyRequests = new Map();
 
+function isMeshyAssetUrl(clean) {
+  return /\.meshy(?:$|[?&])/i.test(clean)
+    || clean.includes("misc/cdn-models")
+    || /^https?:\/\/(assets|api)\.meshy\.ai\/[^?#]*\.glb(?:$|[?&])/i.test(clean);
+}
+
 function isMeshyUrl(url) {
   if (!url || typeof url !== "string") return false;
   const clean = url.split("#")[0];
-  return /\.meshy(?:$|[?&])/i.test(clean) || clean.includes("misc/cdn-models");
+  return isMeshyAssetUrl(clean);
 }
 
 function remember(tabId, url) {

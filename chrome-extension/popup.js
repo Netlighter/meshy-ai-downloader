@@ -18,17 +18,46 @@ function setBusy(isBusy, text) {
 function isMeshyUrl(value) {
   if (!value || typeof value !== "string") return false;
   const clean = value.split("#")[0];
-  return /\.meshy(?:$|[?&])/i.test(clean) || clean.includes("misc/cdn-models");
+  return /\.meshy(?:$|[?&])/i.test(clean)
+    || clean.includes("misc/cdn-models")
+    || /^https?:\/\/(assets|api)\.meshy\.ai\/[^?#]*\.glb(?:$|[?&])/i.test(clean);
 }
 
 function baseNameFromUrl(value) {
   try {
     const path = new URL(value).pathname.split("/").pop() || "model.meshy";
-    const decoded = decodeURIComponent(path).replace(/\.meshy$/i, "");
+    const decoded = decodeURIComponent(path).replace(/\.(meshy|glb)$/i, "");
     return decoded.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").replace(/[. ]+$/g, "") || "model";
   } catch {
     return "model";
   }
+}
+
+function downloadName(base, format) {
+  const clean = base.replace(/\.(stl|obj|mtl|glb|zip)$/i, "");
+  return `${clean || "model"}.${format}`;
+}
+
+function meshyLabel(url) {
+  let file = "";
+  try {
+    file = decodeURIComponent(new URL(url).pathname.split("/").pop() || "");
+  } catch {
+    return url;
+  }
+  if (/_armature\.glb$/i.test(file)) return `⚠ SKELETON ONLY, skip — ${file}`;
+  if (/withSkin\.glb$/i.test(file)) return `✔ FULL MODEL (mesh+textures+skeleton) — ${file}`;
+  if (/\.glb$/i.test(file)) return `GLB — ${file}`;
+  if (/\.meshy$/i.test(file)) return `SOURCE — ${file}`;
+  return file || url;
+}
+
+function meshyRank(url) {
+  if (/withSkin\.glb(?=$|[?&])/i.test(url) && !/_armature/i.test(url)) return 0;
+  if (/\.meshy(?=$|[?&])/i.test(url)) return 1;
+  if (/\.glb(?=$|[?&])/i.test(url) && !/_armature/i.test(url)) return 2;
+  if (/_armature\.glb/i.test(url)) return 3;
+  return 4;
 }
 
 function scanPageForMeshyLinks() {
@@ -38,7 +67,10 @@ function scanPageForMeshyLinks() {
     try {
       const url = new URL(value, location.href);
       const clean = url.href.split("#")[0];
-      if (/\.meshy(?:$|[?&])/i.test(clean) || clean.includes("misc/cdn-models")) urls.add(url.href);
+      const isMeshyAsset = /\.meshy(?:$|[?&])/i.test(clean)
+        || clean.includes("misc/cdn-models")
+        || /^https?:\/\/(assets|api)\.meshy\.ai\/[^?#]*\.glb(?:$|[?&])/i.test(clean);
+      if (isMeshyAsset) urls.add(url.href);
     } catch {
       // Ignore invalid URLs.
     }
@@ -88,10 +120,12 @@ async function getLinksFromActiveTab() {
 
 function fillLinks(links) {
   linksSelect.replaceChildren();
-  for (const link of links) {
+  const sorted = [...links].sort((a, b) => meshyRank(a) - meshyRank(b));
+  for (const link of sorted) {
     const option = document.createElement("option");
     option.value = link;
-    option.textContent = link;
+    option.textContent = meshyLabel(link);
+    option.title = link;
     linksSelect.append(option);
   }
   if (linksSelect.options.length) linksSelect.selectedIndex = 0;
@@ -100,16 +134,18 @@ function fillLinks(links) {
 function downloadBlob(blob, filename) {
   return new Promise((resolve, reject) => {
     const objectUrl = URL.createObjectURL(blob);
-    chrome.downloads.download({ url: objectUrl, filename, conflictAction: "uniquify", saveAs: false }, (downloadId) => {
-      const error = chrome.runtime.lastError;
-      setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
-      if (error) reject(new Error(error.message));
-      else resolve(downloadId);
-    });
+    const anchor = document.createElement("a");
+    anchor.href = objectUrl;
+    anchor.download = filename;
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+    resolve(filename);
   });
 }
 
-function convertInSandbox(buffer, format) {
+function convertInSandbox(buffer, format, options = {}) {
   return new Promise((resolve, reject) => {
     const id = ++jobId;
     const onMessage = (event) => {
@@ -119,7 +155,16 @@ function convertInSandbox(buffer, format) {
       else reject(new Error(event.data.error || "Conversion failed"));
     };
     window.addEventListener("message", onMessage);
-    sandboxFrame.contentWindow.postMessage({ type: "convert", id, format, buffer }, "*", [buffer]);
+    const base = options.base || "model";
+    sandboxFrame.contentWindow.postMessage({
+      type: "convert",
+      id,
+      format,
+      buffer,
+      textureFolder: `${base}_textures`,
+      mtlName: `${base}.mtl`,
+      baseUrl: options.baseUrl,
+    }, "*", [buffer]);
   });
 }
 
@@ -160,12 +205,30 @@ convertButton.addEventListener("click", async () => {
   try {
     const format = formatSelect.value;
     setBusy(true, "Downloading .meshy...");
+    const base = baseNameFromUrl(url);
     const buffer = await fetchArrayBuffer(url);
     setBusy(true, format === "glb" ? "Decoding GLB..." : `Decoding and converting to ${format.toUpperCase()}...`);
-    const output = await convertInSandbox(buffer, format);
-    const mimeTypes = { stl: "model/stl", obj: "model/obj", glb: "model/gltf-binary" };
-    await downloadBlob(new Blob([output], { type: mimeTypes[format] }), `${baseNameFromUrl(url)}.${format}`);
-    statusEl.textContent = `${format.toUpperCase()} generated.`;
+    const output = await convertInSandbox(buffer, format, { base, baseUrl: url });
+
+    if (format === "obj" && output?.zip) {
+      const zipName = downloadName(base, "zip");
+      await downloadBlob(new Blob([output.zip], { type: "application/zip" }), zipName);
+      const stats = output.stats || {};
+      const details = [
+        `${stats.triangles ?? "?"} triangles`,
+        `${stats.texCoords ?? 0} UVs`,
+        `${(output.textures || []).length} texture file(s)`,
+      ];
+      const statusLines = [`Saved as ${zipName}: ${details.join(", ")}.`, ...(stats.warnings || [])];
+      statusEl.textContent = statusLines.join(" ");
+    } else {
+      const mimeTypes = { stl: "model/stl", obj: "model/obj", glb: "model/gltf-binary" };
+      const name = downloadName(base, format);
+      await downloadBlob(new Blob([output], { type: mimeTypes[format] }), name);
+      statusEl.textContent = format === "glb"
+        ? `Saved as ${name} (textures, skeleton and animations included).`
+        : `Saved as ${name}.`;
+    }
   } catch (error) {
     statusEl.textContent = `Error: ${error.message}`;
   } finally {

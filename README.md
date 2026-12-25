@@ -1,58 +1,46 @@
-[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/Z6Z329PHJO)
-Support me if you want and I saved you some money :D
-# Meshy To STL
+# Meshy AI Downloader
 
-Meshy To STL is a Chrome extension that finds `.meshy` files loaded by the current browser tab and converts them to STL, OBJ, or GLB files.
+A Chrome extension that finds Meshy AI model files loaded by the current browser tab and downloads them locally: binary STL for 3D printing, OBJ + MTL + textures in one ZIP for 3D editors, or the original GLB with textures, skeleton (rig) and animations.
 
-## Features
+## Where this comes from
 
-- Detects `.meshy` files from the current page network activity.
-- Also checks browser resource entries from `performance.getEntriesByType("resource")`.
-- Converts Meshy encrypted model files locally in the browser.
-- Exports binary STL for 3D printing, OBJ for 3D editors, or the decoded GLB model.
-- Does not commit Meshy's loader files to this repository.
+Forked from [ChesterTheCatt/meshy-ai-to-stl](https://github.com/ChesterTheCatt/meshy-ai-to-stl). The original scans page traffic for Meshy's encrypted `.meshy` files and converts them to STL/OBJ/GLB.
+
+This fork extends it with:
+
+- **Plain GLB detection** — rigged/animated models (Meshy "animate" mode) have no `.meshy` file at all; they ship regular `*_withSkin*.glb` files on `assets.meshy.ai`. The scanner now finds and ranks them: `_withSkin.glb` (mesh + textures + skeleton + animation) first and selected by default, `_armature.glb` (skeleton only) last with a "skip" label.
+- **EXT_texture_webp / KHR_texture_transform support** — Meshy GLBs store textures behind `EXT_texture_webp`; the original converter looked only at `texture.source` and silently dropped materials. Now materials, UVs (`TEXCOORD_n`), normal maps and texture transforms are exported into the OBJ package.
+- **Single-file OBJ download** — OBJ + MTL + all textures are packed into one ZIP (a built-in store-only ZIP writer), avoiding Chrome's "multiple automatic downloads" block.
+- **Reliable filenames** — downloads go through `<a download>` so files keep proper names and extensions (`model.glb`, not a blob UUID).
+- **Conversion diagnostics** — the popup status reports triangle/UV/texture counts and warnings (e.g. a textured primitive without UVs).
+
+As in the original, decryption of `.meshy` files runs locally in the browser via Meshy's own loader (downloaded by the setup script; never committed here).
 
 ## Installation
 
-Before loading the extension, download the local decoder files:
-
-### Windows
-
-```powershell
-cd C:\path\to\meshy-to-stl
-powershell -ExecutionPolicy Bypass -File .\setup-vendor.ps1
-```
-
-### macOS or Linux
-
-Open Terminal in the extracted project folder and run:
-
-```bash
-sh ./setup-vendor.sh
-```
-
-Then load the extension in Chrome:
-
-1. Open `chrome://extensions`.
-2. Enable `Developer mode`.
-3. Click `Load unpacked`.
-4. Select the project's `chrome-extension` folder.
+1. Download or clone this repository.
+2. Get the local decoder files (needed only for `.meshy` files; GLB files work without them):
+   - Windows: `powershell -ExecutionPolicy Bypass -File .\setup-vendor.ps1`
+   - macOS / Linux: `sh ./setup-vendor.sh`
+3. Open `chrome://extensions`, enable **Developer mode**.
+4. Click **Load unpacked** and select the `chrome-extension` folder.
 
 ## Usage
 
-1. Open the page where the Meshy model is hosted.
-2. Reload the page so the extension can capture network requests.
-3. Click the Meshy To STL extension icon.
-4. Select the detected `.meshy` file.
-5. Choose STL, OBJ, or GLB.
-6. Click the download button.
+1. Open the Meshy model page (e.g. a `meshy.ai/3d-models/...` share link) and reload it so the extension can capture network requests.
+2. Click the extension icon. It lists every model file found, sorted with the best one selected by default:
+   - `✔ FULL MODEL (mesh+textures+skeleton) — ..._withSkin.glb`
+   - `⚠ SKELETON ONLY, skip — ..._armature.glb`
+   - `SOURCE — ....meshy` (encrypted source; GLB output of it equals the model without skin work)
+3. Pick the format:
+   - **GLB** — everything included (textures, rig, animations); import in Blender via *File → Import → glTF 2.0*. Use this if you need the skeleton.
+   - **OBJ** — geometry + UVs + materials + textures as a single ZIP. Note: OBJ cannot store a skeleton.
+   - **STL** — triangle soup for 3D printing, no colors/textures.
+4. Download. The status line reports the saved file name and conversion stats.
 
 ## Notes
 
-- Conversion runs locally in your browser.
-- `chrome-extension/vendor/mesh_loader.js` and `chrome-extension/vendor/mesh_loader.wasm` are intentionally not versioned.
-- On Windows, run `setup-vendor.ps1` after cloning or extracting the project.
-- On macOS or Linux, run `sh ./setup-vendor.sh` after cloning or extracting the project.
-- If the extension says decoder files are missing, run the setup script for your operating system and reload the extension in `chrome://extensions`.
-- The extension requires Google Chrome or a compatible Chromium browser; Safari is not supported.
-- Sites with login, temporary URLs, or strict download permissions may require you to be logged in with the same Chrome session.
+- Conversion runs locally in your browser; no data leaves the machine except the model files the page itself already loads.
+- `chrome-extension/vendor/mesh_loader.js` and `mesh_loader.wasm` are downloaded by the setup script and intentionally not versioned.
+- Sites with login or temporary signed URLs may require you to be logged in to Meshy in the same Chrome session.
+- Requires Chrome or a compatible Chromium browser.
