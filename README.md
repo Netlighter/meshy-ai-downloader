@@ -16,6 +16,9 @@ This fork extends it with:
 
 As in the original, decryption of `.meshy` files runs locally in the browser via Meshy's own loader (downloaded by the setup script; never committed here).
 
+<img width="718" height="508" alt="image" src="https://github.com/user-attachments/assets/96ae1a54-ca81-4194-8535-821d64173e7b" />
+
+
 ## Installation
 
 1. Download or clone this repository.
